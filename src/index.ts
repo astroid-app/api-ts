@@ -32,6 +32,7 @@ import { addEmoji, removeEmoji, updateEmoji } from "./EmojiHandler";
 import { RecordId, StringRecordId, jsonify } from "surrealdb";
 import { migrateEndpointsFromSurrealToPostgres } from "./MigrationHandler";
 import { getErrorTraceback, expressErrorHandler } from "./ErrorHandler";
+import { sendTestMessage } from "./MessageHandler";
 import {
 	createAccessCode,
 	redeemAccessCode,
@@ -50,12 +51,11 @@ const SENTRY_DSN = process.env.SENTRY_DSN;
 Sentry.init({
 	dsn: SENTRY_DSN,
 	tracesSampleRate: 1.0,
-	profilesSampleRate: 1.0,
+	profileSessionSampleRate: 1.0,
 });
 
 
 const app = express();
-
 
 // JSON bodies are parsed losslessly: express.json() would round 64-bit ids
 // sent as numbers (e.g. {"endpointId": 1045439291234459688}).
@@ -1857,6 +1857,63 @@ app.post("/:id/messages", async (req: Request, res: Response): Promise<any> => {
 	} finally {
 		db.release();
 	}
+});
+
+app.post("/:id/test", async (req: Request, res: Response): Promise<any> => {
+	const endpointId = parseId(req.params.id);
+	if (endpointId === null) {
+		return res.status(400).json({ message: "Invalid endpoint id.", status: 400 });
+	}
+	const token = getRequestToken(req);
+	if (!(await checkEndpointToken(endpointId, token))) {
+		return res.status(401).json({ message: "The provided token is invalid.", status: 401 });
+	}
+	if (await is_suspended(endpointId)) {
+		return res.status(403).json({ message: "This endpoint is suspended.", status: 403 });
+	}
+
+	const body = (req.body || {}) as Record<string, unknown>;
+	const rawChannel = body.channel_id ?? body.channelId;
+	const channelId =
+		typeof rawChannel === "string" || typeof rawChannel === "number"
+			? String(rawChannel).trim()
+			: "";
+	if (channelId === "") {
+		return res.status(400).json({ message: "channel_id is required.", status: 400 });
+	}
+
+	const endpoint = await getEndpoint(endpointId);
+	if (!endpoint) {
+		return res.status(404).json({ message: "This endpoint does not exist.", status: 404 });
+	}
+
+	const content = "This is an official test message from Astroid's API.\nIf you **did not** trigger that message on our Dashboard (https://orbithub.astroid.cc) **yourself or through the Astroid developers** (e.g. via support or troubleshooting) **open a ticket** here:\nhttps://discord.com/channels/1045437427965231284/1264967658248339527/1264969368949751909";
+
+	const outcome = await sendTestMessage(
+		endpointId,
+		endpoint,
+		channelId,
+		content
+	);
+	if (!outcome) {
+		return res.status(404).json({
+			message: `Channel ${channelId} is not part of any bridge of this endpoint.`,
+			status: 404,
+		});
+	}
+
+	const allOk = outcome.results.every((r) => r.ok);
+	const anyOk = outcome.results.some((r) => r.ok);
+	return res.status(allOk ? 200 : anyOk ? 207 : 502).json({
+		message: allOk
+			? "Test message sent to all linked channels."
+			: anyOk
+				? "Test message could not be sent to some linked channels."
+				: "Test message could not be sent to any linked channel.",
+		status: allOk ? 200 : anyOk ? 207 : 502,
+		bridge: outcome.bridge,
+		results: outcome.results,
+	});
 });
 
 app.post("/create", async (req: Request, res: Response): Promise<any> => {

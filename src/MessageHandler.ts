@@ -156,8 +156,9 @@ export async function distribute(
 				Array.isArray(updated_json.config.channels[platform]) &&
 				updated_json.config.channels[platform]?.length > 0
 		);
-		updated_json.meta.read[sender] = true;
-
+		if (sender != "api") {
+			updated_json.meta.read[sender] = true;
+		}
 		let attachments: Attachment[] | null = null;
 		if (updated_json.meta.message.attachments?.length > 0) {
 			attachments = [];
@@ -845,4 +846,192 @@ export async function send_to_revolt(
 		log("DEBUG", "Skipping send_to_revolt: already claimed by another sender");
 		return true;
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Test messages
+// ---------------------------------------------------------------------------
+
+export const TEST_MESSAGE_PLATFORMS = ["discord", "nerimity", "revolt"] as const;
+export type TestMessagePlatform = (typeof TEST_MESSAGE_PLATFORMS)[number];
+
+export type TestMessageResult = {
+	platform: TestMessagePlatform;
+	channel: string;
+	ok: boolean;
+	error?: string;
+};
+
+export type Bridge = {
+	index: number;
+	channels: Partial<Record<TestMessagePlatform, string>>;
+};
+
+const TEST_MESSAGE_AUTHOR = "Astroid";
+const TEST_MESSAGE_AVATAR = "https://api.astroid.cc/assets/logo";
+
+/**
+ * Finds the bridge a channel belongs to. Bridges are stored column-wise:
+ * config.channels.<platform>[i] are all linked with each other for the same i.
+ */
+export function findBridgeByChannel(
+	endpoint: Endpoint,
+	channelId: string
+): Bridge | null {
+	const channels = endpoint.config?.channels ?? ({} as Endpoint["config"]["channels"]);
+	for (const platform of TEST_MESSAGE_PLATFORMS) {
+		const list = Array.isArray(channels[platform]) ? channels[platform] : [];
+		const index = list.findIndex((c: unknown) => String(c) === channelId);
+		if (index === -1) continue;
+
+		const bridge: Bridge = { index, channels: {} };
+		for (const p of TEST_MESSAGE_PLATFORMS) {
+			const linked = Array.isArray(channels[p]) ? channels[p][index] : undefined;
+			if (linked !== undefined && linked !== null && String(linked).trim() !== "") {
+				bridge.channels[p] = String(linked);
+			}
+		}
+		return bridge;
+	}
+	return null;
+}
+
+async function sendTestToDiscord(
+	endpoint: Endpoint,
+	index: number,
+	content: string
+): Promise<void> {
+	const webhook = endpoint.config.webhooks?.discord?.[index];
+	if (!webhook || !String(webhook).startsWith("http")) {
+		throw new Error("No Discord webhook configured for this bridge");
+	}
+	const webhookClient = new discord.WebhookClient(
+		{ url: webhook },
+		{ rest: { retries: 0, timeout: 30_000 } }
+	);
+	try {
+		const response = await webhookClient.send({
+			content,
+			username: TEST_MESSAGE_AUTHOR,
+			avatarURL: TEST_MESSAGE_AVATAR,
+		});
+		if (!response.id) throw new Error("Discord returned no message id");
+	} finally {
+		webhookClient.destroy();
+	}
+}
+
+async function sendTestToNerimity(
+	endpoint: Endpoint,
+	index: number,
+	channelId: string,
+	content: string
+): Promise<void> {
+	const candidate = endpoint.config.webhooks?.nerimity?.[index];
+	const webhookUrl =
+		endpoint.config.isbeta === true && candidate && String(candidate).startsWith("http")
+			? String(candidate)
+			: null;
+
+	if (webhookUrl) {
+		await axios.post(webhookUrl, {
+			content,
+			username: TEST_MESSAGE_AUTHOR,
+			avatarUrl: TEST_MESSAGE_AVATAR,
+		});
+		return;
+	}
+
+	const authToken = endpoint.config.isbeta
+		? process.env.BETA_NERIMITY_TOKEN
+		: process.env.NERIMITY_TOKEN;
+	if (!authToken) {
+		throw new Error(
+			`Missing Nerimity token for ${endpoint.config.isbeta ? "beta" : "live"} mode`
+		);
+	}
+	await axios.post(
+		`https://nerimity.com/api/channels/${channelId}/messages`,
+		{ content: `**${TEST_MESSAGE_AUTHOR}**: ${content}` },
+		{ headers: { Authorization: authToken } }
+	);
+}
+
+async function sendTestToRevolt(
+	endpoint: Endpoint,
+	channelId: string,
+	content: string
+): Promise<void> {
+	const botToken = endpoint.config.isbeta
+		? process.env.BETA_REVOLT_TOKEN || process.env.REVOLT_TOKEN
+		: process.env.REVOLT_TOKEN;
+	if (!botToken) {
+		throw new Error(
+			`Missing Revolt token for ${endpoint.config.isbeta ? "beta" : "live"} mode`
+		);
+	}
+	await axios.post(
+		`https://api.stoat.chat/channels/${channelId}/messages`,
+		{
+			content,
+			masquerade: { name: TEST_MESSAGE_AUTHOR, avatar: TEST_MESSAGE_AVATAR },
+		},
+		{ headers: { "X-Bot-Token": botToken } }
+	);
+}
+
+/**
+ * Sends a test message to every channel of the bridge that `channelId`
+ * (a Discord, Nerimity or Revolt channel id) belongs to, including that
+ * channel itself.
+ *
+ * This deliberately bypasses the message queue, meta.message and the
+ * meta.read claim flags, so it can never interfere with a real message that
+ * is being distributed at the same time.
+ *
+ * Returns null if the channel is not part of any bridge of this endpoint.
+ */
+export async function sendTestMessage(
+	endpointId: bigint,
+	endpoint: Endpoint,
+	channelId: string,
+	content: string
+): Promise<{ bridge: Bridge; results: TestMessageResult[] } | null> {
+	const bridge = findBridgeByChannel(endpoint, channelId);
+	if (!bridge) return null;
+
+	const targets = Object.entries(bridge.channels) as [TestMessagePlatform, string][];
+	const settled = await Promise.allSettled(
+		targets.map(([platform, channel]) => {
+			switch (platform) {
+				case "discord":
+					return sendTestToDiscord(endpoint, bridge.index, content);
+				case "nerimity":
+					return sendTestToNerimity(endpoint, bridge.index, channel, content);
+				case "revolt":
+					return sendTestToRevolt(endpoint, channel, content);
+			}
+		})
+	);
+
+	const results: TestMessageResult[] = settled.map((result, i) => {
+		const [platform, channel] = targets[i];
+		if (result.status === "fulfilled") {
+			log("INFO", `Sent test message to ${platform} channel ${channel} (endpoint ${endpointId})`);
+			return { platform, channel, ok: true };
+		}
+		const error = formatSendError(result.reason);
+		log("WARN", `Test message to ${platform} channel ${channel} failed (endpoint ${endpointId}): ${error}`);
+		// Only the short message goes back to the caller; the full error with
+		// stack and response body stays in the logs.
+		const reason = result.reason;
+		const shortError = axios.isAxiosError(reason)
+			? `${reason.response?.status ?? "network error"}: ${JSON.stringify(reason.response?.data ?? reason.message)}`
+			: reason instanceof Error
+				? reason.message
+				: String(reason);
+		return { platform, channel, ok: false, error: shortError };
+	});
+
+	return { bridge, results };
 }
