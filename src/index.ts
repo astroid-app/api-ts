@@ -1103,7 +1103,7 @@ app.get("/channel/name/:platform", async (req: Request, res: Response): Promise<
 			});
 			if (!response.ok) {
 				const beta_response = await fetch(`https://discord.com/api/v10/channels/${id}`, {
-					headers: { Authorization: `Bot ${process.env.DISCORD_TOKEN}` },
+					headers: { Authorization: `Bot ${process.env.DISCORD_2_TOKEN}` },
 				});
 				if (!beta_response.ok) {
 					return res.status(404).json({ message: "This channel does not exist." });
